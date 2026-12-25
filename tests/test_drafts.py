@@ -98,6 +98,75 @@ def test_unreadable_profile_is_an_error_not_a_crash(temp_db):
     assert profile()["status"] == "error"
 
 
+# ---- the checker
+
+def filled(*message_blocks):
+    """A profile whose four sections are filled, followed by the given message rules."""
+    top = "".join(f"## {name}\nSomething true.\n\n" for name in me.SECTIONS[:4])
+    return top + "## Message rules\n" + "\n".join(message_blocks) + "\n"
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["### Message {n}", "Message {n}:", "**Message {n}**", "- Message {n}:", "**Message {n}:**",
+     "- **Message {n}**:", "## message {n}", "MESSAGE {n}:", "* message {n}:", "Message {n}"],
+)
+@pytest.mark.parametrize("inline", [False, True])
+def test_message_labels_in_many_styles(label, inline):
+    blocks = []
+    for n in (1, 2, 3):
+        line = label.format(n=n)
+        if inline and not line.startswith("#") and line != f"Message {n}":
+            blocks.append(f"{line} Keep it short.")  # the rule on the same line
+        else:
+            blocks.append(f"{line}\nKeep it short.")
+    assert me.unfilled_sections(filled(*blocks)) == []
+
+
+@pytest.mark.parametrize("label", ["### Message {n}", "Message {n}:", "**Message {n}**", "- Message {n}:"])
+def test_a_label_with_nothing_under_it_is_empty(label):
+    blocks = [label.format(n=1) + "\nKeep it short.", label.format(n=2), label.format(n=3) + "\n-  ..."]
+    assert me.unfilled_sections(filled(*blocks)) == ["Message 2", "Message 3"]
+
+
+def test_a_sentence_about_a_message_is_not_a_label():
+    text = filled("Message 1 should be short.", "Message 10: no", "Message 2: short", "Message 3: short")
+    assert me.unfilled_sections(text) == ["Message 1"]
+
+
+def test_template_wording_without_its_arrows_still_counts_as_empty():
+    bare = me.TEMPLATE.replace("<!-- ", "").replace(" -->", "")
+    assert me.unfilled_sections(bare) == list(me.REQUIRED)
+    one_arrow = me.TEMPLATE.replace("<!-- Your name", "Your name")
+    assert "Who I am" in me.unfilled_sections(one_arrow)
+
+
+def test_template_wording_plus_real_text_is_filled():
+    text = me.TEMPLATE.replace("<!-- ", "").replace(" -->", "")
+    text = text.replace("## My goal\n", "## My goal\nFind clients.\n")
+    assert "My goal" not in me.unfilled_sections(text)
+
+
+def test_real_text_in_any_language_counts():
+    text = filled("Message 1: छोटो", "Message 2: 短く", "Message 3: court")
+    assert me.unfilled_sections(text) == []
+
+
+def test_missing_sections_are_named_with_a_two_line_example(temp_db):
+    text = (EXAMPLES / "student.md").read_text(encoding="utf-8")
+    temp_db.with_name("me.md").write_text(text.split("### Message 2")[0], encoding="utf-8")
+    res = profile()
+    assert res["unfilled_sections"] == ["Message 2", "Message 3"]
+    for name in ("Message 2", "Message 3"):
+        assert len(me.EXAMPLES[name].splitlines()) == 2 and me.EXAMPLES[name] in res["message"]
+    assert me.EXAMPLES["Message 1"] not in res["message"]
+
+
+def test_the_examples_themselves_pass_the_checker():
+    assert set(me.EXAMPLES) == set(me.REQUIRED)
+    assert me.unfilled_sections("\n\n".join(me.EXAMPLES.values())) == []
+
+
 # ---- drafts
 
 def test_save_is_safe_to_repeat_and_never_overwrites():

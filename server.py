@@ -191,8 +191,9 @@ READ_THE_SOURCE = "Remind the user to read the source of any fact used before th
 def get_my_profile() -> dict:
     """Read the user's me.md: who they are, their goal, tone, things never to do and the rules for
     messages 1, 2 and 3. Call it before writing any draft. The file is created from a template on
-    first use. Returns status "ready", "unfilled" (tell the user which sections to fill in and
-    where the file is; never make up details about them) or "error"."""
+    first use. Returns status "ready", "unfilled" (tell the user which sections to fill in, where
+    the file is and show the two-line example for each; never make up details about them, and
+    never put the example text in their file) or "error"."""
     location = str(me.path())
     try:
         created, content = me.load()
@@ -203,7 +204,11 @@ def get_my_profile() -> dict:
     if empty:
         start = "me.md was just created from a template. " if created else ""
         result["unfilled_sections"] = empty
-        result["message"] = f"{start}It is not filled in yet: fill in {', '.join(empty)} in {location}"
+        examples = "\n\n".join(me.EXAMPLES[name] for name in empty)
+        result["message"] = (
+            f"{start}It is not filled in yet: fill in {', '.join(empty)} in {location}\n\n"
+            f"For example:\n\n{examples}"
+        )
     return result
 
 
@@ -290,7 +295,7 @@ def draft_message(linkedin_url: str) -> str:
     url = db.normalize_url(linkedin_url)
     return f"""Draft my next LinkedIn message to the person at {url}. You write it; I send it myself.
 
-1. Call get_my_profile. If it is not "ready", tell me what to fill in and where the file is, and stop.
+1. Call get_my_profile. If it is not "ready", tell me what to fill in and where the file is, show the examples, and stop.
 2. Call get_contact. If they are not saved, tell me and stop. If they replied or are finished, tell
    me and stop. Write the message with their next_message_number. Call list_drafts: if a draft
    for that number exists, show it and ask before changing it. Don't repeat what earlier sent

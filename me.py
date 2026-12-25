@@ -37,16 +37,53 @@ TEMPLATE = """# About me
 """
 
 
+# Shown when a section is missing: two made-up lines the user can copy the shape of.
+EXAMPLES = {
+    "Who I am": "## Who I am\nI'm Sam Example, a support lead at a small software company.",
+    "My goal": "## My goal\nLearn how two or three teams handle customer onboarding.",
+    "My tone": "## My tone\nShort, friendly and plain. No emojis.",
+    "Never do": "## Never do\nNo flattery and no invented facts.",
+    "Message 1": "### Message 1\nUnder 50 words. One real detail, then one easy question.",
+    "Message 2": "### Message 2\nUnder 50 words. Add something new, such as a short example.",
+    "Message 3": "### Message 3\nUnder 30 words. Thank them and leave the door open.",
+}
+
+# "Message 1" written as a heading, "Message 1:", "**Message 1**" or "- Message 1:". Without a
+# heading mark it needs a colon, bold or the end of the line, so ordinary sentences don't count.
+MESSAGE_LABEL = re.compile(
+    r"""\s*(?:(?P<hash>\#{1,6})|[-*+](?=\s))?\s*(?P<bold>\*\*|__)?\s*
+        message\s*(?P<number>[123])(?!\w)
+        (?P<end>\s*:?\s*(?(bold)(?:\*\*|__))\s*:?)
+        (?P<rest>.*)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _plain(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+# The wording of the template's notes: still there without its arrow marks, it is not an answer.
+TEMPLATE_NOTES = [_plain(note) for note in re.findall(r"<!--(.*?)-->", TEMPLATE, flags=re.DOTALL)]
+
+
 def path() -> Path:
     return db.db_path().with_name("me.md")
 
 
 def unfilled_sections(text: str) -> list[str]:
-    """The required sections that are missing or have no text outside <!-- notes -->."""
+    """The required sections that are missing, have no real text outside <!-- notes -->, or
+    only still have the template's wording."""
     wanted = {name.casefold() for name in REQUIRED + SECTIONS}
-    bodies: dict[str, str] = {}
+    bodies: dict[str, list[str]] = {}
     current = None
     for line in re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL).splitlines():
+        label = MESSAGE_LABEL.fullmatch(line)
+        if label and (label["hash"] or label["bold"] or ":" in label["end"] or not label["rest"].strip()):
+            current = f"message {label['number']}"
+            if not label["hash"]:  # text after a heading is only a title; elsewhere it is the rule
+                bodies.setdefault(current, []).append(label["rest"])
+            continue
         heading = re.match(r"\s*(#{1,6})\s+(.*?)[\s:]*$", line)
         if heading:
             name = heading[2].casefold()
@@ -56,8 +93,15 @@ def unfilled_sections(text: str) -> list[str]:
                 current = None
             continue  # a smaller heading of the user's own stays part of its section
         if current:
-            bodies[current] = bodies.get(current, "") + line.strip()
-    return [name for name in REQUIRED if not bodies.get(name.casefold())]
+            bodies.setdefault(current, []).append(line)
+
+    def is_empty(name: str) -> bool:
+        body = _plain(" ".join(bodies.get(name.casefold(), [])))
+        for note in TEMPLATE_NOTES:
+            body = body.replace(note, "")
+        return not any(ch.isalnum() for ch in body)
+
+    return [name for name in REQUIRED if is_empty(name)]
 
 
 def load() -> tuple[bool, str]:
