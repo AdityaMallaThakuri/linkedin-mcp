@@ -113,7 +113,9 @@ def test_one_type_cannot_fill_the_list_and_totals_are_given(site):
                                     *[site.url(f"/item-{i}") for i in range(25)]), headers=XML)
     res = map_site(site.url("/"))
     listed = [p["label"] for p in res["pages"]]
-    assert (listed.count("news"), listed.count("other"), listed.count("team")) == (10, 10, 1)
+    # every type gets up to 10 places first; then the empty ones are filled
+    assert len(listed) == 30 and listed.count("team") == 1
+    assert min(listed.count("news"), listed.count("other")) >= 10
     assert res["found_by_label"] == {"team": 1, "news": 40, "other": 25}
 
 
@@ -154,3 +156,16 @@ def web_tool_description(name):
             return {t.name: t.description for t in await c.list_tools()}
 
     return asyncio.run(go())[name]
+
+
+def test_empty_places_are_filled_with_top_level_pages_first(site):
+    home(site, [("/team", "Team")])
+    site.add("/sitemap.xml", urlset(*[site.url(f"/docs/guides/page-{i}") for i in range(20)],
+                                    *[site.url(f"/item-{i}") for i in range(10)],
+                                    site.url("/pricing"), site.url("/blog/one")), headers=XML)
+    res = map_site(site.url("/"))
+    paths = [p["url"].removeprefix(site.url("")) for p in res["pages"]]
+    assert len(paths) == 30 and res["found"] == 33  # 32 pages for 30 places once /team is in
+    for top in ("/pricing", *[f"/item-{i}" for i in range(10)], "/team", "/blog/one"):
+        assert top in paths
+    assert sum(p.startswith("/docs/") for p in paths) == 17  # only the deep ones are left out

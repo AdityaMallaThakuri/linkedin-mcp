@@ -71,7 +71,7 @@ def test_a_capped_list_and_a_long_blog_does_not_crowd_out_the_team(site):
     site.add("/sitemap.xml", urlset(*[site.url(f"/blog/post-{i}") for i in range(80)],
                                     site.url("/careers"), site.url("/deals")), headers=XML)
     res = run(site.url("/"))
-    assert len(res["pages"]) == 14 and res["found"] == 84  # 10 news at most, and the four others
+    assert len(res["pages"]) == 30 and res["found"] == 84  # the blog only takes what is left over
     assert {"team", "about", "deals", "careers", "news"} == {p["label"] for p in res["pages"]}
 
 

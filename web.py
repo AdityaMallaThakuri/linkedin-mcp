@@ -1005,22 +1005,31 @@ def group_languages(found: dict[str, dict]) -> dict[str, dict]:
     return result
 
 
+def _rank(entry: dict) -> tuple:
+    """Top-level addresses before deep ones, then home page links, then short addresses."""
+    path = httpx.URL(entry["url"]).path.strip("/")
+    return (path.count("/"), entry["found_in"] != "home", len(entry["url"]))
+
+
 def _pick(found: dict[str, dict]) -> list[dict]:
-    """Up to MAP_PAGES pages and MAP_PER_LABEL of each label, taking turns between labels.
-    Within a label: home page links first, then shallow addresses."""
+    """Up to MAP_PAGES pages. First each label gets up to MAP_PER_LABEL places, in turns, so a
+    long blog can't crowd out the team. Places still empty then go to the best of the rest."""
     order = ("team", "about", "deals", "careers", "news", "other")
     groups = {label: [] for label in order}
     for entry in found.values():
         groups[entry["label"]].append(entry)
-    for group in groups.values():
-        group.sort(key=lambda e: (e["found_in"] != "home", e["url"].rstrip("/").count("/"), len(e["url"])))
+    rest = []
+    for label, group in groups.items():
+        group.sort(key=_rank)
+        rest += group[MAP_PER_LABEL:]
         del group[MAP_PER_LABEL:]
     picked = []
     while len(picked) < MAP_PAGES and any(groups.values()):
         for label in order:
             if groups[label] and len(picked) < MAP_PAGES:
                 picked.append(groups[label].pop(0))
-    return sorted(picked, key=lambda e: order.index(e["label"]))
+    picked += sorted(rest, key=_rank)[:MAP_PAGES - len(picked)]
+    return sorted(picked, key=lambda e: (order.index(e["label"]), _rank(e)))
 
 
 async def _map(root: str) -> dict:
