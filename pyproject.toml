@@ -1,0 +1,17 @@
+[project]
+name = "linkedin-mcp"
+version = "0.1.0"
+description = "MCP server that saves LinkedIn leads to a local SQLite database"
+requires-python = ">=3.10"
+dependencies = [
+    "fastmcp",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,15 @@
+*.db
+*.db-wal
+*.db-shm
+*.csv
+*.pdf
+*.zip
+data/
+me.md
+.env
+.venv/
+__pycache__/
+
+# Files inside examples/ are allowed, even if a pattern above would match them
+!examples/
+!examples/**
