@@ -55,6 +55,11 @@ def _is_handle(handle: str) -> bool:
     )
 
 
+def posts_url(profile_url: str) -> str:
+    """The page listing a contact's posts, for the user to open. The app never fetches it."""
+    return f"{normalize_url(profile_url)}/recent-activity/all/"
+
+
 def is_profile_url(url: str) -> bool:
     match = PROFILE_RE.fullmatch(normalize_url(url))
     return bool(match) and _is_handle(match[1])
