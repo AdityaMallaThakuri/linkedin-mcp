@@ -1,6 +1,8 @@
+import json
 import os
 import re
 import sqlite3
+import time
 import unicodedata
 from contextlib import closing
 from datetime import date, datetime, timedelta
@@ -499,3 +501,72 @@ def contacts_page(status: str | None = None, limit: int | None = None) -> tuple[
 def all_contacts(status: str | None = None, limit: int | None = None) -> list[dict]:
     """Just the rows of contacts_page()."""
     return contacts_page(status, limit)[0]
+
+
+# ---------------------------------------------------------------- page cache (its own file)
+
+# Numbered migrations of cache.db, tracked by its own user_version. No backup: it is only a cache.
+CACHE_MIGRATIONS = [
+    # 1: cached pages
+    ["CREATE TABLE pages (url TEXT PRIMARY KEY, fetched_at REAL NOT NULL, data TEXT NOT NULL)"],
+]
+
+
+def cache_path() -> Path:
+    return db_path().with_name("cache.db")
+
+
+def connect_cache() -> sqlite3.Connection:
+    path = cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
+    if conn.execute("PRAGMA user_version").fetchone()[0] < len(CACHE_MIGRATIONS):
+        conn.execute("PRAGMA auto_vacuum = FULL")  # deleting shrinks the file; set before any table
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            for number, steps in enumerate(CACHE_MIGRATIONS[version:], start=version + 1):
+                for step in steps:
+                    conn.execute(step)
+                conn.execute(f"PRAGMA user_version = {number}")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            conn.close()
+            raise
+    return conn
+
+
+def cache_get(url: str, max_age: float) -> dict | None:
+    """The cached page if it is younger than max_age seconds. A broken cache is just a miss."""
+    try:
+        with closing(connect_cache()) as conn:
+            row = conn.execute(
+                "SELECT data FROM pages WHERE url = ? AND fetched_at > ?", (url, time.time() - max_age)
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+    except (sqlite3.Error, ValueError, OSError):
+        return None
+
+
+def cache_put(url: str, data: dict, keep: float, max_bytes: int) -> None:
+    """Store a page, drop entries older than `keep` seconds, then drop the oldest until the file
+    is under max_bytes. Failing to cache never fails the read."""
+    try:
+        with closing(connect_cache()) as conn:
+            with conn:
+                conn.execute("DELETE FROM pages WHERE fetched_at <= ?", (time.time() - keep,))
+                conn.execute(
+                    "INSERT OR REPLACE INTO pages (url, fetched_at, data) VALUES (?, ?, ?)",
+                    (url, time.time(), json.dumps(data)),
+                )
+            page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+            while conn.execute("PRAGMA page_count").fetchone()[0] * page_size > max_bytes:
+                with conn:
+                    removed = conn.execute(
+                        "DELETE FROM pages WHERE url IN (SELECT url FROM pages ORDER BY fetched_at LIMIT ?)", (5,)
+                    ).rowcount
+                if not removed:
+                    break
+    except (sqlite3.Error, OSError):
+        pass
