@@ -38,7 +38,7 @@ def test_lists_all_tools():
 
     assert run(go()) == {"add_contact", "update_contact", "list_contacts", "delete_contact", "mark_sent", "mark_replied", "contacts_due_today", "save_fact", "get_contact", "delete_fact",
         "get_my_profile", "save_draft", "update_draft", "list_drafts",
-        "read_page"}
+        "read_page", "map_site"}
 
 
 def test_add_then_list():

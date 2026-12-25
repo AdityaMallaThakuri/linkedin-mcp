@@ -18,7 +18,8 @@ import weakref
 import zlib
 from datetime import date
 from html.parser import HTMLParser
-from urllib.parse import urljoin
+from urllib.parse import unquote, urljoin
+from xml.etree import ElementTree
 
 import httpx
 import trafilatura
@@ -40,6 +41,9 @@ BROWSER_IDLE = 60.0
 TEXT_CHUNK = 4000
 TEXT_STORED = 100_000
 MAX_LINKS = 30
+MAP_PAGES = 30
+MAX_SITEMAPS = 6  # files read per site, indexes included
+MAX_SITEMAP_URLS = 5000
 CACHE_FRESH = 24 * 3600
 CACHE_KEEP = 7 * 24 * 3600
 CACHE_MAX_BYTES = 100 * 1024 * 1024
@@ -679,10 +683,11 @@ async def render(url: str) -> tuple[str, str]:
             _browser["idle"] = asyncio.create_task(_close_when_idle())
 
 
-# ---------------------------------------------------------------- read_page
+# ---------------------------------------------------------------- loading one page
 
-async def _load_page(url: str) -> dict:
-    """Fetch and read one page, using the browser only if the page needs JavaScript."""
+async def _load_html(url: str) -> tuple[str, str, PageParser | None, str]:
+    """(final_url, source, parsed HTML or None for plain text, how it was fetched).
+    The browser is used only if the page needs JavaScript; without it, BrowserUnavailable."""
     final, status, headers, body = await fetch(url)
     _check_status(status, headers)
     kind = headers.get("content-type", "").split(";")[0].strip().lower()
@@ -690,20 +695,33 @@ async def _load_page(url: str) -> dict:
         raise Failure("error", f"not a web page ({kind})")
     source = _decode(body, headers)
     if kind == "text/plain":
-        return {"url": final, "title": "", "author": None, "date": None,
-                "text": source.strip()[:TEXT_STORED], "links": [], "fetched_with": "http"}
+        return final, source, None, "http"
     parser = parse_html(source)
     if reason := _wall(parser, source, url, final):
         raise Failure("blocked", reason)
-    used = "http"
-    if _needs_javascript(parser):
-        try:
-            final, source = await render(final)
-        except BrowserUnavailable:
-            raise Failure("error", INSTALL_HINT) from None
-        parser, used = parse_html(source), "browser"
-        if reason := _wall(parser, source, url, final):
-            raise Failure("blocked", reason)
+    if not _needs_javascript(parser):
+        return final, source, parser, "http"
+    try:
+        final, source = await render(final)
+    except BrowserUnavailable as e:
+        e.static = (final, parser)  # what the normal request did see
+        raise
+    parser = parse_html(source)
+    if reason := _wall(parser, source, url, final):
+        raise Failure("blocked", reason)
+    return final, source, parser, "browser"
+
+
+# ---------------------------------------------------------------- read_page
+
+async def _load_page(url: str) -> dict:
+    try:
+        final, source, parser, used = await _load_html(url)
+    except BrowserUnavailable:
+        raise Failure("error", INSTALL_HINT) from None
+    if parser is None:
+        return {"url": final, "title": "", "author": None, "date": None,
+                "text": source.strip()[:TEXT_STORED], "links": [], "fetched_with": used}
     author, day = _declared(parser)
     text = await asyncio.to_thread(_main_text, source, parser)
     title = parser.meta.get("og:title") or parser.title
@@ -730,3 +748,160 @@ async def read_page(url: str, offset: int = 0, refresh: bool = False) -> dict:
         "text_length": len(text), "truncated": start + TEXT_CHUNK < len(text),
         "cached": cached, "notice": NOTICE,
     }
+
+
+# ---------------------------------------------------------------- map_site
+
+# The order matters: "join our team" is about careers, not about the team.
+LABELS = (
+    ("careers", r"careers?|jobs?|hiring|vacanc(y|ies)|openings|join([ _-](us|our[ _-]team|the[ _-]team))?"),
+    ("team", r"((our|the|meet[ _-]the)[ _-])?(team|people|leadership|management|staff|partners|professionals)"),
+    ("deals", r"((our|recent|selected)[ _-])?(deals?|transactions?|portfolio|tombstones|investments|"
+              r"track[ _-]record|case[ _-]stud(y|ies))"),
+    ("news", r"((company|latest)[ _-])?(news|newsroom|blog|press([ _-]releases?)?|articles?|insights|media|updates)"),
+    ("about", r"about([ _-](us|the[ _-]firm|the[ _-]company))?|company|who[ _-]we[ _-]are|our[ _-](story|firm)|mission"),
+)
+NOT_PAGES = re.compile(
+    r"\.(pdf|jpe?g|png|gif|svg|webp|ico|css|js|json|xml|zip|gz|mp[34]|mov|docx?|xlsx?|pptx?|woff2?)$", re.IGNORECASE)
+
+
+def label_page(url: str, text: str = "") -> str:
+    """team, news, deals, careers, about or other: from the address, else from the link's words."""
+    path = unquote(httpx.URL(url).path).lower()
+    for segment in path.split("/"):
+        segment = re.sub(r"\.(html?|php|aspx?)$", "", segment)
+        for label, pattern in LABELS:
+            if re.fullmatch(pattern, segment):
+                return label
+    words = " ".join(text.lower().split())
+    for label, pattern in LABELS:
+        if re.fullmatch(pattern, words):
+            return label
+    return "other"
+
+
+def _same_site(url: str, site: str) -> str | None:
+    """The address tidied, if it is a page on this site that may be listed."""
+    try:
+        parsed = check_url(url)
+    except (Failure, ValueError):
+        return None
+    if _site(parsed.host) != site or NOT_PAGES.search(parsed.path):
+        return None
+    return str(parsed)
+
+
+def parse_sitemap(body: bytes) -> tuple[list[str], list[str]]:
+    """(page URLs, further sitemap URLs). Files declaring a DTD or entities are ignored."""
+    if body[:2] == b"\x1f\x8b":  # a .xml.gz file
+        data = bytearray()
+        try:
+            _inflate(data, zlib.decompressobj(zlib.MAX_WBITS | 16), body, MAX_BYTES)
+        except zlib.error:
+            return [], []
+        if len(data) > MAX_BYTES:
+            return [], []
+        body = bytes(data)
+    if b"<!DOCTYPE" in body or b"<!ENTITY" in body or b"\x00" in body:
+        return [], []
+    try:
+        root = ElementTree.fromstring(body)
+    except (ElementTree.ParseError, ValueError, LookupError):
+        return [], []
+    found = [(el.text or "").strip() for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "loc"]
+    found = [u for u in found if u][:MAX_SITEMAP_URLS]
+    return ([], found) if root.tag.rsplit("}", 1)[-1] == "sitemapindex" else (found, [])
+
+
+async def _sitemap_urls(queue: list[str], site: str) -> list[str]:
+    pages, seen = [], set()
+    while queue and len(seen) < MAX_SITEMAPS and len(pages) < MAX_SITEMAP_URLS:
+        url = queue.pop(0)
+        if url in seen or not _is_on(url, site):
+            continue
+        seen.add(url)
+        try:
+            _, status, _, body = await fetch(url)
+        except Failure:
+            continue  # a sitemap is a bonus: the home page links still count
+        if status == 200:
+            found, more = parse_sitemap(body)
+            pages += found
+            queue += more
+    return pages
+
+
+def _is_on(url: str, site: str) -> bool:
+    try:
+        return _site(check_url(url).host) == site
+    except (Failure, ValueError):
+        return False
+
+
+def _pick(found: dict[str, dict]) -> list[dict]:
+    """Up to MAP_PAGES pages, taking turns between labels so a long blog can't crowd out the team.
+    Within a label: home page links first, then shallow addresses."""
+    order = ("team", "about", "deals", "careers", "news", "other")
+    groups = {label: [] for label in order}
+    for entry in found.values():
+        groups[entry["label"]].append(entry)
+    for group in groups.values():
+        group.sort(key=lambda e: (e["found_in"] != "home", e["url"].rstrip("/").count("/"), len(e["url"])))
+    picked = []
+    while len(picked) < MAP_PAGES and any(groups.values()):
+        for label in order:
+            if groups[label] and len(picked) < MAP_PAGES:
+                picked.append(groups[label].pop(0))
+    return sorted(picked, key=lambda e: order.index(e["label"]))
+
+
+async def _map(root: str) -> dict:
+    notes, used = [], "http"
+    try:
+        final, _, parser, used = await _load_html(root)
+    except BrowserUnavailable as e:
+        final, parser = e.static
+        notes.append(INSTALL_HINT)
+    home = check_url(final)
+    site = _site(home.host)
+    found: dict[str, dict] = {}
+
+    def add(url: str, text: str, where: str) -> None:
+        url = _same_site(url, site)
+        if not url or url.rstrip("/") == str(home).rstrip("/"):
+            return
+        key = url.rstrip("/")
+        entry = found.get(key)
+        if entry is None:
+            found[key] = {"url": url, "label": label_page(url, text), "text": text, "found_in": where}
+        elif not entry["text"] and text:
+            entry.update(text=text, label=label_page(entry["url"], text))
+
+    for href, words in parser.links if parser else []:
+        with contextlib.suppress(ValueError):
+            add(urljoin(final, href), " ".join(" ".join(words).split())[:100], "home")
+    rules, _, listed = await robots_for(home)
+    origin = f"{home.scheme}://{home.netloc.decode('ascii')}"
+    for url in await _sitemap_urls(listed + [origin + "/sitemap.xml"], site):
+        add(url, "", "sitemap")
+    allowed = {k: e for k, e in found.items() if robots_allows(rules, check_url(e["url"]).raw_path.decode("ascii"))}
+    if not allowed and notes:
+        raise Failure("error", INSTALL_HINT)
+    return {"url": str(home), "pages": _pick(allowed), "found": len(allowed), "fetched_with": used, "notes": notes}
+
+
+async def map_site(url: str, refresh: bool = False) -> dict:
+    try:
+        asked = check_url(url)
+        root = f"{asked.scheme}://{asked.netloc.decode('ascii')}/"
+        result = None if refresh else db.cache_get("map " + root, CACHE_FRESH)
+        cached = result is not None
+        if result is None:
+            result = await _map(root)
+            if not result["notes"]:  # an incomplete map is not worth remembering
+                db.cache_put("map " + root, result, CACHE_KEEP, CACHE_MAX_BYTES)
+    except Failure as e:
+        return {"status": e.status, "url": url, "reason": e.reason}
+    except Exception as e:
+        return {"status": "error", "url": url, "reason": f"unexpected problem: {type(e).__name__}"}
+    return {"status": "ok", **result, "cached": cached, "notice": NOTICE}
