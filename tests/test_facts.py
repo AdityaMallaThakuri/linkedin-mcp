@@ -156,13 +156,33 @@ def test_upgrade_from_version_3_keeps_contacts_and_takes_a_backup(temp_db, monke
 def test_research_person_prompt():
     async def go():
         async with Client(server.mcp) as c:
-            assert [p.name for p in await c.list_prompts()] == ["research_person"]
+            [prompt] = await c.list_prompts()
             result = await c.get_prompt("research_person", {"linkedin_url": "linkedin.com/in/jane-example/"})
-            return result.messages[0].content.text
+            return prompt, result.messages[0].content.text
 
-    text = run(go())
-    for expected in (URL, "paste", "public sources", "up to 5", "save_fact", "get_contact", "Never log in"):
+    prompt, text = run(go())
+    assert prompt.name == "research_person"
+    assert [(a.name, a.required) for a in prompt.arguments] == [("linkedin_url", True)]  # no profile text needed
+    text = " ".join(text.split())
+    for expected in (
+        URL,
+        "Profile text is optional",
+        "their name together with their company, the company website, and recent news",
+        "Never open linkedin.com pages",
+        "match their company or link to this exact profile URL",
+        "If you are unsure, do not save it",
+        "recent deals, projects, posts and opinions over basic facts",
+        "up to 5 facts",
+        "show me the card",
+        "fewer than 2",
+        "About section and a recent post",
+    ):
         assert expected in text
+    assert "wait for it" not in text  # it no longer stops to wait for a paste
+    # search first, then check the person, save, show the card, and only then ask for more
+    order = [text.index(s) for s in (
+        "Search public sources", "Before saving", "with save_fact", "show me the card", "fewer than 2")]
+    assert order == sorted(order)
 
 
 @pytest.mark.parametrize("link", ["http://example.com", "HTTPS://Example.com/a?b=1#c"])
