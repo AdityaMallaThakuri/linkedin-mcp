@@ -357,15 +357,41 @@ def test_draft_message_prompt():
         URL,
         "get_my_profile",
         "get_contact",
-        "Pick one real fact",
+        "best connects to my offer in me.md, not simply the newest",
         "open the actual page, not a listing or search result",
         "author, date and main point",
         "Never open linkedin.com pages",
         "Invent nothing",
-        "no good fact, write a simpler message",
+        "They do X, so our offer could help with Y.",
+        "doesn't make sense, choose another fact",
+        "If no fact connects, say so plainly",
+        "a simple honest message that claims no link, or skipping this person",
+        "wait for my choice before saving",
+        "Never force a link",
+        "strong",
+        "medium",
+        "weak",
+        "one-line reason",
         "save_draft",
         "always pass that fact's id as fact_id",
-        "name the one fact you used and its source link",
+        "the one fact you used and its source link",
         "remind me to read the source before I send it",
+    ):
+        assert expected in text
+
+
+def test_save_draft_description_asks_for_a_fact_that_fits():
+    async def go():
+        async with Client(server.mcp) as c:
+            return {t.name: t.description for t in await c.list_tools()}
+
+    text = " ".join(run(go())["save_draft"].split())
+    for expected in (
+        "best connects to the user's offer in me.md, not the newest",
+        "They do X, so our offer could help with Y.",
+        "choose another fact",
+        "simple honest message or skipping this person",
+        "never force a link",
+        "strong, medium or weak with a one-line reason",
     ):
         assert expected in text
