@@ -1,14 +1,17 @@
 import os
 import re
 import sqlite3
+import unicodedata
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import unquote_to_bytes
 
 import settings
 
 DEFAULT_DB = Path.home() / ".outreach-brain" / "outreach.db"
 STATUSES = ("new", "contacted", "replied", "finished")
+FACT_KINDS = ("role", "company", "background", "post", "news", "shared", "other")
 
 
 def db_path() -> Path:
@@ -19,7 +22,7 @@ def db_path() -> Path:
 
 # ---------------------------------------------------------------- URLs
 
-PROFILE_RE = re.compile(r"https://www\.linkedin\.com/in/[^/]+")
+PROFILE_RE = re.compile(r"https://www\.linkedin\.com/in/([^/]+)")
 
 
 def normalize_url(url: str) -> str:
@@ -36,8 +39,24 @@ def normalize_url(url: str) -> str:
     return "https://" + "/".join(parts)
 
 
+def _is_handle(handle: str) -> bool:
+    """A profile handle: letters in any language (with their accent and vowel marks), digits,
+    hyphens and underscores, written directly or percent-encoded as UTF-8."""
+    if re.search(r"%(?![0-9a-fA-F]{2})", handle):
+        return False
+    try:
+        decoded = unquote_to_bytes(handle).decode("utf-8")
+    except UnicodeError:
+        return False
+    return bool(decoded) and all(
+        ch in "-_" or unicodedata.category(ch)[0] in "LM" or unicodedata.category(ch) == "Nd"
+        for ch in decoded
+    )
+
+
 def is_profile_url(url: str) -> bool:
-    return bool(PROFILE_RE.fullmatch(normalize_url(url)))
+    match = PROFILE_RE.fullmatch(normalize_url(url))
+    return bool(match) and _is_handle(match[1])
 
 
 # ---------------------------------------------------------------- schema + migrations
@@ -90,46 +109,79 @@ MIGRATIONS = [
     ],
     # 3: one-time cleanup of URLs saved before normalization existed
     [_clean_urls],
+    # 4: research facts. NOCASE makes "the same fact" ignore letter case.
+    [
+        """
+        CREATE TABLE facts (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+            kind       TEXT NOT NULL,
+            text       TEXT NOT NULL COLLATE NOCASE,
+            source_url TEXT NOT NULL,
+            fact_date  TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (contact_id, text)
+        )
+        """,
+    ],
 ]
+
+
+def _backup_before_migrating(path: Path, version: int) -> None:
+    """Copy a database that already has data to a new file before migrating it: <name>.bak-v<version>,
+    with a timestamp added if that name is taken. An existing file is never overwritten."""
+    with closing(sqlite3.connect(path)) as source:
+        if not source.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").fetchone():
+            return  # a brand-new database: nothing to lose
+        base = f"{path.name}.bak-v{version}"
+        target = path.with_name(base)
+        stamped = f"{base}-{datetime.now():%Y%m%d-%H%M%S}"
+        attempt = 1
+        while target.exists():
+            target = path.with_name(stamped if attempt == 1 else f"{stamped}-{attempt}")
+            attempt += 1
+        with closing(sqlite3.connect(target)) as bak:
+            source.backup(bak)
 
 
 def migrate(db: sqlite3.Connection) -> None:
     """Apply any MIGRATIONS not yet applied, tracked by PRAGMA user_version.
-    Each migration runs in its own transaction: all its steps land, or none do."""
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    for number, steps in enumerate(MIGRATIONS[version:], start=version + 1):
+    Each migration runs in its own transaction: all its steps land, or none do.
+    BEGIN IMMEDIATE takes the write lock first and the version is read inside it, so a second
+    process waits and then skips what is already done. The backup is made under that lock,
+    before this process changes anything; if it fails, nothing is migrated."""
+    path = Path(db.execute("PRAGMA database_list").fetchone()[2])
+    backed_up = False
+    while True:
         try:
-            db.execute("BEGIN")
-            for step in steps:
+            db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version >= len(MIGRATIONS):
+                db.commit()
+                return
+            if not backed_up:
+                _backup_before_migrating(path, version)
+                backed_up = True
+            if version == 0:
+                db.execute(BASELINE_SCHEMA)
+            for step in MIGRATIONS[version]:
                 step(db) if callable(step) else db.execute(step)
-            db.execute(f"PRAGMA user_version = {number}")
+            db.execute(f"PRAGMA user_version = {version + 1}")
             db.commit()
         except Exception:
             db.rollback()
             raise
 
 
-def _backup_before_migrating(conn: sqlite3.Connection, path: Path, version: int) -> None:
-    """Copy a database that already has data to <name>.bak-v<version> before migrating it.
-    An existing backup is never overwritten."""
-    has_data = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").fetchone()
-    target = path.with_name(f"{path.name}.bak-v{version}")
-    if has_data and not target.exists():
-        with closing(sqlite3.connect(target)) as bak:
-            conn.backup(bak)
-
-
 def connect() -> sqlite3.Connection:
     """Open the database, creating and migrating it as needed. Migrations run once, not on every open."""
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, timeout=30)  # wait out another process's migration
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")  # per connection; SQLite leaves it off by default
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version < len(MIGRATIONS):
-        _backup_before_migrating(conn, path, version)
-        if version == 0:
-            conn.executescript(BASELINE_SCHEMA)
         migrate(conn)
     return conn
 
@@ -181,6 +233,62 @@ def delete_contact(linkedin_url: str) -> bool:
     with closing(connect()) as conn, conn:
         cur = conn.execute("DELETE FROM contacts WHERE linkedin_url = ?", (key,))
         return cur.rowcount > 0
+
+
+MAX_INT = 2**63 - 1  # the largest integer SQLite can hold
+
+
+def get_contact(linkedin_url: str, fact_limit: int, offset: int = 0) -> tuple[dict | None, list[dict], int]:
+    """A contact, a page of their facts (most recently saved first, skipping `offset`) and how
+    many facts they have in all. (None, [], 0) if not saved."""
+    key = normalize_url(linkedin_url)
+    with closing(connect()) as conn:
+        row = conn.execute("SELECT * FROM contacts WHERE linkedin_url = ?", (key,)).fetchone()
+        if row is None:
+            return None, [], 0
+        facts = conn.execute(
+            "SELECT * FROM facts WHERE contact_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            (row["id"], fact_limit, min(offset, MAX_INT)),
+        ).fetchall()
+        total = conn.execute("SELECT COUNT(*) FROM facts WHERE contact_id = ?", (row["id"],)).fetchone()[0]
+    return dict(row), [dict(f) for f in facts], total
+
+
+# ---------------------------------------------------------------- facts
+
+def insert_fact(
+    linkedin_url: str, kind: str, text: str, source_url: str, fact_date: str | None = None
+) -> tuple[str, dict | None]:
+    """Save a fact about a contact. The same text for the same contact is stored once.
+    Returns (outcome, fact): "saved", "already_saved" (the stored fact) or "not_found" (no contact)."""
+    key = normalize_url(linkedin_url)
+    with closing(connect()) as conn, conn:
+        contact = conn.execute("SELECT id FROM contacts WHERE linkedin_url = ?", (key,)).fetchone()
+        if contact is None:
+            return "not_found", None
+        cur = conn.execute(
+            "INSERT INTO facts (contact_id, kind, text, source_url, fact_date) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (contact_id, text) DO NOTHING",
+            (contact["id"], kind, text, source_url, fact_date),
+        )
+        row = conn.execute(
+            "SELECT * FROM facts WHERE contact_id = ? AND text = ?", (contact["id"], text)
+        ).fetchone()
+    return ("saved" if cur.rowcount else "already_saved"), dict(row)
+
+
+def delete_fact(linkedin_url: str, fact_id: int) -> dict | None:
+    """Delete one fact, only if it belongs to this contact. Returns the deleted fact, or None."""
+    if not 0 < fact_id <= MAX_INT:
+        return None
+    key = normalize_url(linkedin_url)
+    with closing(connect()) as conn, conn:
+        row = conn.execute(
+            "DELETE FROM facts WHERE id = ? AND contact_id = (SELECT id FROM contacts WHERE linkedin_url = ?) "
+            "RETURNING *",
+            (fact_id, key),
+        ).fetchone()
+    return dict(row) if row else None
 
 
 def mark_sent(linkedin_url: str, message_number: int, today: date | None = None) -> tuple[str, dict | None]:

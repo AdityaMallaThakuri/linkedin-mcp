@@ -36,7 +36,7 @@ def test_lists_all_tools():
         async with Client(server.mcp) as c:
             return {t.name for t in await c.list_tools()}
 
-    assert run(go()) == {"add_contact", "update_contact", "list_contacts", "delete_contact", "mark_sent", "mark_replied", "contacts_due_today"}
+    assert run(go()) == {"add_contact", "update_contact", "list_contacts", "delete_contact", "mark_sent", "mark_replied", "contacts_due_today", "save_fact", "get_contact", "delete_fact"}
 
 
 def test_add_then_list():

@@ -9,3 +9,10 @@ MAX_MESSAGES = len(FOLLOW_UP_DAYS) + 1
 
 # How many contacts list_contacts returns unless asked for a different number.
 DEFAULT_LIST_LIMIT = 20
+
+# Research facts: the longest one accepted, how many get_contact shows,
+# and how many the research_person prompt saves at most.
+MAX_FACT_LENGTH = 400
+CARD_FACT_LIMIT = 10
+MAX_CARD_FACT_LIMIT = 50
+RESEARCH_FACT_LIMIT = 5
