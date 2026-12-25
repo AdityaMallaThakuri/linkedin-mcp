@@ -42,6 +42,9 @@ TEXT_CHUNK = 4000
 TEXT_STORED = 100_000
 MAX_LINKS = 30
 MAP_PAGES = 30
+MAP_PER_LABEL = 10  # so bulk pages of one type can't fill the list
+MAX_FRAME_LINKS = 5
+KEEP_RATIO = 0.6  # below this share of the page's content, the extractor has dropped too much
 MAX_SITEMAPS = 6  # files read per site, indexes included
 MAX_SITEMAP_URLS = 5000
 CACHE_FRESH = 24 * 3600
@@ -346,6 +349,11 @@ async def fetch(url: str, *, robots: bool = True, page: bool = True, headers: di
 # ---------------------------------------------------------------- reading HTML
 
 SKIPPED = {"script", "style", "noscript", "template", "svg"}
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+BLOCKS = {"address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt", "figure", "footer",
+          "h1", "h2", "h3", "h4", "h5", "h6", "header", "li", "main", "nav", "ol", "p", "pre", "section",
+          "table", "td", "th", "tr", "ul"}
+COOKIE_BOX = re.compile(r"(cookie|consent)[-_]?(banner|bar|notice|popup|modal|dialog|wrapper|container)", re.IGNORECASE)
 
 
 class PageParser(HTMLParser):
@@ -356,9 +364,37 @@ class PageParser(HTMLParser):
         self._text, self._noscript, self._open = [], [], []
         self._link = None
         self._in_json_ld = False
+        self.frames, self.headings = [], []
+        self._stack = []  # (tag, is part of a menu, is main content)
+        self._blocks = [[]]  # visible text outside menus, header, footer and cookie boxes
+        self._heading = None
+
+    def _new_block(self):
+        if self._blocks[-1]:
+            self._blocks.append([])
+
+    def _inside(self, index: int) -> bool:
+        return any(entry[index] for entry in self._stack)
+
+    def _enter(self, tag, a):
+        role = a.get("role", "").lower()
+        menu = (tag in ("nav", "aside") or role in ("navigation", "banner", "contentinfo")
+                # a header or footer inside the main content belongs to it
+                or (tag in ("header", "footer") and not self._inside(2))
+                or (tag not in ("html", "body") and bool(COOKIE_BOX.search(f"{a.get('id', '')} {a.get('class', '')}"))))
+        self._stack.append((tag, menu, tag in ("main", "article") or role == "main"))
 
     def handle_starttag(self, tag, attrs):
         a = {k: v or "" for k, v in attrs}
+        if tag in BLOCKS:
+            self._new_block()
+        if tag not in VOID:
+            self._enter(tag, a)
+        if tag == "h1":
+            self._heading = []
+            self.headings.append(self._heading)
+        if tag == "iframe" and (a.get("src") or a.get("data-src")):
+            self.frames.append((a.get("src") or a.get("data-src")).strip())
         if tag == "meta":
             key = (a.get("property") or a.get("name") or a.get("itemprop") or "").lower()
             if key and a.get("content"):
@@ -366,7 +402,8 @@ class PageParser(HTMLParser):
         elif tag == "time" and a.get("itemprop", "").lower() == "datepublished" and a.get("datetime"):
             self.meta.setdefault("datepublished", a["datetime"])
         elif tag == "a" and a.get("href"):
-            self._link = [a["href"].strip(), []]
+            rank = 2 if self._inside(1) else 0 if self._inside(2) else 1  # content, other, menu
+            self._link = [a["href"].strip(), [], rank]
             self.links.append(self._link)
         elif tag == "input" and a.get("type", "").lower() == "password":
             self.has_password = True
@@ -381,6 +418,14 @@ class PageParser(HTMLParser):
             self._open.append(tag)
 
     def handle_endtag(self, tag):
+        if tag in BLOCKS:
+            self._new_block()
+        if tag == "h1":
+            self._heading = None
+        for i in range(len(self._stack) - 1, -1, -1):
+            if self._stack[i][0] == tag:
+                del self._stack[i:]
+                break
         if tag == "a":
             self._link = None
         if tag == "script":
@@ -398,12 +443,22 @@ class PageParser(HTMLParser):
                 self.json_ld[-1] += data
         elif data.strip():
             self._text.append(data.strip())
+            if not self._inside(1):
+                self._blocks[-1].append(data.strip())
+            if self._heading is not None:
+                self._heading.append(data.strip())
             if self._link:
                 self._link[1].append(data.strip())
 
     @property
     def text(self) -> str:
         return "\n".join(self._text)
+
+    @property
+    def content(self) -> str:
+        """The visible text without menus, header, footer and cookie boxes, one block per line."""
+        lines = (re.sub(r" ([.,;:!?)\]])", r"\1", " ".join(" ".join(b).split())) for b in self._blocks)
+        return "\n".join(line for line in lines if line)
 
     @property
     def noscript(self) -> str:
@@ -456,23 +511,53 @@ def _declared(parser: PageParser) -> tuple[str | None, str | None]:
     return (author.strip()[:200] if author else None), day
 
 
+def _same_party(host: str, other: str) -> bool:
+    host, other = _site(host), _site(other)
+    return host == other or host.endswith("." + other) or other.endswith("." + host)
+
+
+def _absolute(base: str, href: str) -> httpx.URL | None:
+    try:
+        url = httpx.URL(urljoin(base, href).split("#")[0])
+    except (ValueError, httpx.InvalidURL):
+        return None
+    return url if url.scheme in ("http", "https") and url.host else None
+
+
+def _other_frames(parser: PageParser, base: str) -> list[dict]:
+    """Frames that come from another site (bookings, videos): never loaded, only linked."""
+    host = httpx.URL(base).host
+    found = {}
+    for src in parser.frames:
+        url = _absolute(base, src)
+        if url and not _same_party(url.host, host):
+            found[str(url)] = {"url": str(url), "text": f"embedded frame: {url.host}"}
+    return list(found.values())[:MAX_FRAME_LINKS]
+
+
 def _links(parser: PageParser, base: str) -> list[dict]:
-    """Links worth following: web links with text, the same site's first."""
+    """Links worth following: main content first, then the rest of the page, then menus;
+    within each, the same site's first."""
     host = _site(httpx.URL(base).host)
-    seen: dict[str, str] = {}
-    for href, words in parser.links:
-        try:
-            absolute = urljoin(base, href).split("#")[0]
-            url = httpx.URL(absolute)
-        except (ValueError, httpx.InvalidURL):
-            continue
-        if url.scheme not in ("http", "https") or absolute == base:
+    seen: dict[str, list] = {}  # url -> [rank, label]
+    for href, words, rank in parser.links:
+        url = _absolute(base, href)
+        if url is None or str(url) == base:
             continue
         label = " ".join(" ".join(words).split())[:100]
-        if not seen.get(absolute):
-            seen[absolute] = label
-    ordered = sorted(seen.items(), key=lambda kv: _site(httpx.URL(kv[0]).host) != host)
-    return [{"url": url, "text": label} for url, label in ordered[:MAX_LINKS]]
+        entry = seen.setdefault(str(url), [rank, label])
+        entry[0] = min(entry[0], rank)
+        entry[1] = entry[1] or label
+    frames = _other_frames(parser, base)
+    for frame in frames:
+        seen.pop(frame["url"], None)
+    ordered = sorted(seen.items(), key=lambda kv: (kv[1][0], _site(httpx.URL(kv[0]).host) != host))
+    links = [{"url": url, "text": label} for url, (_, label) in ordered]
+    before_menus = sum(1 for _, (rank, _) in ordered if rank < 2)
+    links[before_menus:before_menus] = frames
+    shown = links[:MAX_LINKS]
+    missing = [f for f in frames if f not in shown]
+    return shown[:MAX_LINKS - len(missing)] + missing
 
 
 def _decode(body: bytes, headers) -> str:
@@ -501,6 +586,30 @@ def _wall(parser: PageParser, source: str, asked: str, final: str) -> str | None
     return None
 
 
+NOT_FOUND = re.compile(
+    r"(?:(?:oops[!,]? |sorry,? )?(?:404[ :\-]*)?(?:(?:this|the|that) )?page"
+    r"(?: you(?:'re| are| were)? (?:looking for|requested))? "
+    r"(?:(?:was |is )?not found|(?:could not|cannot|can't|couldn't) be found|(?:does not|doesn't) exist)"
+    r"|(?:404[ :\-]*)?(?:page )?not found|(?:error )?404(?: error)?)[.!]?", re.IGNORECASE)
+
+
+def _says_not_found(parser: PageParser) -> bool:
+    """A title or main heading that is a "not found" message, on a page with little else.
+    The whole heading must be that message, so an article about 404 errors doesn't count."""
+    if len(parser.content) >= 600:
+        return False
+    title = " ".join(parser.title.split())
+    headings = [title, *re.split(r"\s+[|\-\u2013\u2014]\s+", title), *(" ".join(h) for h in parser.headings)]
+    return any(NOT_FOUND.fullmatch(" ".join(h.split()).replace("\u2019", "'")) for h in headings)
+
+
+def _check_content(parser: PageParser, source: str, asked: str, final: str) -> None:
+    if reason := _wall(parser, source, asked, final):
+        raise Failure("blocked", reason)
+    if _says_not_found(parser):
+        raise Failure("not_found", "the page says it was not found, though the site answered 200")
+
+
 def _needs_javascript(parser: PageParser) -> bool:
     length = len(parser.text)
     return bool(parser.scripts) and length < 200 and (
@@ -508,11 +617,29 @@ def _needs_javascript(parser: PageParser) -> bool:
 
 
 def _main_text(source: str, parser: PageParser) -> str:
+    """The extractor's text, unless it kept much less than the page's content: then the content."""
     try:
         text = trafilatura.extract(source, include_comments=False, favor_recall=True)
     except Exception:  # the extractor must never take the tool down
         text = None
-    return (text or parser.text).strip()[:TEXT_STORED]
+    text, content = (text or "").strip(), parser.content
+    kept, there = len(" ".join(text.split())), len(" ".join(content.split()))
+    if not text or (there - kept > 200 and kept < KEEP_RATIO * there):
+        text = content or text or parser.text
+    return text
+
+
+def _warning(parser: PageParser, final: str, text: str, used: str) -> str | None:
+    """Why text may still be missing, or None."""
+    if len(text) > TEXT_STORED:
+        return f"Text is missing: only the first {TEXT_STORED:,} characters of this very long page are kept."
+    if _other_frames(parser, final):
+        return "Text may be missing: frames embedded from other sites were not read (see links)."
+    content = len(parser.content)  # outside menus: the extractor can return menus on an empty page
+    if content < 500 and (len(parser.text) > max(3 * content, content + 1000)
+                          or (used == "http" and parser.scripts and content < 200)):
+        return "Text may be missing: very little was found on this page outside its menus."
+    return None
 
 
 def _check_status(status: int, headers) -> None:
@@ -588,6 +715,7 @@ class _Load:
 
     def __init__(self):
         self.requests, self.bytes, self.failure, self.over = 0, 0, None, False
+        self.host = ""  # the site the main page is on
 
 
 async def _handle(route, load: _Load) -> None:
@@ -596,6 +724,10 @@ async def _handle(route, load: _Load) -> None:
         main = request.is_navigation_request() and request.frame.parent_frame is None
         if request.resource_type in ("image", "media", "font") or request.method != "GET":
             return await route.abort()
+        if main:
+            load.host = httpx.URL(request.url).host
+        elif request.is_navigation_request() and not _same_party(httpx.URL(request.url).host, load.host):
+            return await route.abort()  # a frame from another site: not loaded, and not counted
         load.requests += 1
         remaining = BROWSER_MAX_BYTES - load.bytes
         if load.requests > BROWSER_MAX_REQUESTS or remaining <= 0:
@@ -641,6 +773,7 @@ async def render(url: str) -> tuple[str, str]:
         _browser["active"] += 1
         context = None
         load = _Load()
+        load.host = host
         try:
             context = await browser.new_context(
                 user_agent=USER_AGENT, service_workers="block", accept_downloads=False)
@@ -697,8 +830,7 @@ async def _load_html(url: str) -> tuple[str, str, PageParser | None, str]:
     if kind == "text/plain":
         return final, source, None, "http"
     parser = parse_html(source)
-    if reason := _wall(parser, source, url, final):
-        raise Failure("blocked", reason)
+    _check_content(parser, source, url, final)
     if not _needs_javascript(parser):
         return final, source, parser, "http"
     try:
@@ -707,8 +839,7 @@ async def _load_html(url: str) -> tuple[str, str, PageParser | None, str]:
         e.static = (final, parser)  # what the normal request did see
         raise
     parser = parse_html(source)
-    if reason := _wall(parser, source, url, final):
-        raise Failure("blocked", reason)
+    _check_content(parser, source, url, final)
     return final, source, parser, "browser"
 
 
@@ -721,12 +852,13 @@ async def _load_page(url: str) -> dict:
         raise Failure("error", INSTALL_HINT) from None
     if parser is None:
         return {"url": final, "title": "", "author": None, "date": None,
-                "text": source.strip()[:TEXT_STORED], "links": [], "fetched_with": used}
+                "text": source.strip()[:TEXT_STORED], "links": [], "fetched_with": used, "warning": None}
     author, day = _declared(parser)
     text = await asyncio.to_thread(_main_text, source, parser)
     title = parser.meta.get("og:title") or parser.title
     return {"url": final, "title": " ".join(title.split())[:300], "author": author, "date": day,
-            "text": text, "links": _links(parser, final), "fetched_with": used}
+            "text": text[:TEXT_STORED], "links": _links(parser, final), "fetched_with": used,
+            "warning": _warning(parser, final, text, used)}
 
 
 async def read_page(url: str, offset: int = 0, refresh: bool = False) -> dict:
@@ -838,8 +970,43 @@ def _is_on(url: str, site: str) -> bool:
         return False
 
 
+LOCALE = re.compile(
+    r"(ar|bg|cs|da|de|el|en|es|et|fi|fr|he|hi|hr|hu|id|it|ja|ko|lt|lv|ms|nl|no|pl|pt|ro|ru|sk|sl|sv|th|tr|uk|vi|zh)"
+    r"([-_][a-z]{2,4})?", re.IGNORECASE)
+LANGUAGES = (
+    "afaanoromoo|afrique|amharic|arabic|azeri|azerbaijani|bengali|burmese|chinese|dari|french|gahuza|german|"
+    "gujarati|hausa|hindi|igbo|indonesia|japanese|korean|kyrgyz|marathi|mundo|nepali|pashto|persian|pidgin|"
+    "polish|portuguese|portuguese-brazil|punjabi|russian|serbian|sinhala|somali|spanish|swahili|tamil|telugu|"
+    "thai|tigrinya|turkce|turkish|ukrainian|urdu|uzbek|vietnamese|yoruba")
+LANGUAGE_LABEL = re.compile(rf"\((?:{LANGUAGES})\)$", re.IGNORECASE)
+
+
+def group_languages(found: dict[str, dict]) -> dict[str, dict]:
+    """One entry for a page that exists in several languages, the others listed with it."""
+    same: dict[tuple, list] = {}  # addresses that differ only by a leading /fr/ or /de-de/
+    editions = []  # whole editions named after their language, such as /hindi
+    for key, entry in found.items():
+        url = httpx.URL(entry["url"])
+        parts = [p for p in url.path.split("/") if p]
+        if len(parts) == 1 and (re.fullmatch(LANGUAGES, parts[0].lower()) or LANGUAGE_LABEL.search(entry["text"])):
+            editions.append(key)
+            continue
+        locale = parts[0].lower() if parts and LOCALE.fullmatch(parts[0]) else ""
+        rest = "/".join(parts[1:] if locale else parts)
+        same.setdefault((rest, url.query), []).append((bool(locale) and not locale.startswith("en"), locale, key))
+    groups = [[key for _, _, key in sorted(members)] for members in same.values()]
+    groups += [sorted(editions)] if len(editions) >= 3 else [[key] for key in editions]
+    result = {}
+    for keys in groups:
+        entry = found[keys[0]]
+        if len(keys) > 1:
+            entry["language_versions"] = sorted(found[k]["url"] for k in keys[1:])[:20]
+        result[keys[0]] = entry
+    return result
+
+
 def _pick(found: dict[str, dict]) -> list[dict]:
-    """Up to MAP_PAGES pages, taking turns between labels so a long blog can't crowd out the team.
+    """Up to MAP_PAGES pages and MAP_PER_LABEL of each label, taking turns between labels.
     Within a label: home page links first, then shallow addresses."""
     order = ("team", "about", "deals", "careers", "news", "other")
     groups = {label: [] for label in order}
@@ -847,6 +1014,7 @@ def _pick(found: dict[str, dict]) -> list[dict]:
         groups[entry["label"]].append(entry)
     for group in groups.values():
         group.sort(key=lambda e: (e["found_in"] != "home", e["url"].rstrip("/").count("/"), len(e["url"])))
+        del group[MAP_PER_LABEL:]
     picked = []
     while len(picked) < MAP_PAGES and any(groups.values()):
         for label in order:
@@ -877,7 +1045,7 @@ async def _map(root: str) -> dict:
         elif not entry["text"] and text:
             entry.update(text=text, label=label_page(entry["url"], text))
 
-    for href, words in parser.links if parser else []:
+    for href, words, _ in parser.links if parser else []:
         with contextlib.suppress(ValueError):
             add(urljoin(final, href), " ".join(" ".join(words).split())[:100], "home")
     rules, _, listed = await robots_for(home)
@@ -887,7 +1055,12 @@ async def _map(root: str) -> dict:
     allowed = {k: e for k, e in found.items() if robots_allows(rules, check_url(e["url"]).raw_path.decode("ascii"))}
     if not allowed and notes:
         raise Failure("error", INSTALL_HINT)
-    return {"url": str(home), "pages": _pick(allowed), "found": len(allowed), "fetched_with": used, "notes": notes}
+    allowed = group_languages(allowed)
+    totals: dict[str, int] = {}
+    for entry in allowed.values():
+        totals[entry["label"]] = totals.get(entry["label"], 0) + 1
+    return {"url": str(home), "pages": _pick(allowed), "found": len(allowed), "found_by_label": totals,
+            "fetched_with": used, "notes": notes}
 
 
 async def map_site(url: str, refresh: bool = False) -> dict:

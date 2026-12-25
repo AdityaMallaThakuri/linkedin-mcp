@@ -66,12 +66,12 @@ def test_labels(path, text, label):
     assert web.label_page("https://example.com" + path, text) == label
 
 
-def test_thirty_pages_at_most_and_a_long_blog_does_not_crowd_out_the_team(site):
+def test_a_capped_list_and_a_long_blog_does_not_crowd_out_the_team(site):
     home(site, [("/team", "Team"), ("/about", "About")])
     site.add("/sitemap.xml", urlset(*[site.url(f"/blog/post-{i}") for i in range(80)],
                                     site.url("/careers"), site.url("/deals")), headers=XML)
     res = run(site.url("/"))
-    assert len(res["pages"]) == 30 and res["found"] == 84
+    assert len(res["pages"]) == 14 and res["found"] == 84  # 10 news at most, and the four others
     assert {"team", "about", "deals", "careers", "news"} == {p["label"] for p in res["pages"]}
 
 
