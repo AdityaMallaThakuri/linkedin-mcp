@@ -222,6 +222,6 @@ def test_two_processes_can_migrate_at_once(temp_db, version):
     with closing(sqlite3.connect(temp_db)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert tables - {"sqlite_sequence"} == {"contacts", "facts"}
+    assert tables - {"sqlite_sequence"} == {"contacts", "facts", "drafts"}
     assert names(temp_db, "contacts") == ["Jane Example"]
     assert len(backups(temp_db)) == 1  # only the process that migrated

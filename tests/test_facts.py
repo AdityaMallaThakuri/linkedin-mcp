@@ -156,7 +156,7 @@ def test_upgrade_from_version_3_keeps_contacts_and_takes_a_backup(temp_db, monke
 def test_research_person_prompt():
     async def go():
         async with Client(server.mcp) as c:
-            [prompt] = await c.list_prompts()
+            [prompt] = [p for p in await c.list_prompts() if p.name == "research_person"]
             result = await c.get_prompt("research_person", {"linkedin_url": "linkedin.com/in/jane-example/"})
             return prompt, result.messages[0].content.text
 

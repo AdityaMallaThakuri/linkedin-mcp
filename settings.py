@@ -16,3 +16,6 @@ MAX_FACT_LENGTH = 400
 CARD_FACT_LIMIT = 10
 MAX_CARD_FACT_LIMIT = 50
 RESEARCH_FACT_LIMIT = 5
+
+# The longest draft accepted (LinkedIn's own message limit).
+MAX_DRAFT_LENGTH = 8000

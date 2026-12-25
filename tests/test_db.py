@@ -84,7 +84,7 @@ def test_upgrade_v0_database_keeps_data_and_renames(temp_db):
     ]
     assert all((c["status"], c["messages_sent"], c["next_follow_up"]) == ("new", 0, None) for c in contacts)
     conn = sqlite3.connect(temp_db)
-    assert tables(conn) == {"contacts", "facts"}  # no leftover `leads`
+    assert tables(conn) == {"contacts", "facts", "drafts"}  # no leftover `leads`
     assert conn.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
     # AUTOINCREMENT survives the rename: the next id continues, never reuses 1 or 2
     created, new = db.insert_contact("linkedin.com/in/carol")

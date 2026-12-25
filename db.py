@@ -11,6 +11,7 @@ import settings
 
 DEFAULT_DB = Path.home() / ".outreach-brain" / "outreach.db"
 STATUSES = ("new", "contacted", "replied", "finished")
+DRAFT_STATUSES = ("draft", "approved", "sent")
 FACT_KINDS = ("role", "company", "background", "post", "news", "shared", "other")
 
 
@@ -121,6 +122,22 @@ MIGRATIONS = [
             fact_date  TEXT,
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             UNIQUE (contact_id, text)
+        )
+        """,
+    ],
+    # 5: message drafts, one per contact per message number
+    [
+        """
+        CREATE TABLE drafts (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            contact_id     INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+            message_number INTEGER NOT NULL,
+            text           TEXT NOT NULL,
+            fact_id        INTEGER REFERENCES facts(id) ON DELETE SET NULL,
+            status         TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'approved', 'sent')),
+            created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (contact_id, message_number)
         )
         """,
     ],
@@ -291,6 +308,105 @@ def delete_fact(linkedin_url: str, fact_id: int) -> dict | None:
     return dict(row) if row else None
 
 
+# ---------------------------------------------------------------- drafts
+
+def _find_draft(conn: sqlite3.Connection, linkedin_url: str, message_number: int):
+    """(contact row, draft row); either can be None."""
+    contact = conn.execute(
+        "SELECT * FROM contacts WHERE linkedin_url = ?", (normalize_url(linkedin_url),)
+    ).fetchone()
+    if contact is None:
+        return None, None
+    draft = conn.execute(
+        "SELECT * FROM drafts WHERE contact_id = ? AND message_number = ?", (contact["id"], message_number)
+    ).fetchone()
+    return contact, draft
+
+
+def _owns_fact(conn: sqlite3.Connection, contact_id: int, fact_id: int) -> bool:
+    if not 0 < fact_id <= MAX_INT:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM facts WHERE id = ? AND contact_id = ?", (fact_id, contact_id)
+    ).fetchone() is not None
+
+
+def insert_draft(
+    linkedin_url: str, message_number: int, text: str, fact_id: int | None = None
+) -> tuple[str, dict | None]:
+    """Save a new draft. An existing one is never overwritten. Returns (outcome, draft):
+    "saved", "already_saved" (same text and fact), "already_exists" (something differs: use
+    update_draft), "already_sent", "closed" (contact replied/finished), "not_found" (no contact)
+    or "bad_fact" (fact_id is not one of this contact's facts)."""
+    with closing(connect()) as conn, conn:
+        contact, draft = _find_draft(conn, linkedin_url, message_number)
+        if contact is None:
+            return "not_found", None
+        if fact_id is not None and not _owns_fact(conn, contact["id"], fact_id):
+            return "bad_fact", None
+        if draft is not None:
+            if draft["status"] == "sent":
+                return "already_sent", dict(draft)
+            same = draft["text"] == text and fact_id in (None, draft["fact_id"])
+            return ("already_saved" if same else "already_exists"), dict(draft)
+        if message_number <= contact["messages_sent"]:
+            return "already_sent", None
+        if contact["status"] in ("replied", "finished"):
+            return "closed", None
+        row = conn.execute(
+            "INSERT INTO drafts (contact_id, message_number, text, fact_id) VALUES (?, ?, ?, ?) RETURNING *",
+            (contact["id"], message_number, text, fact_id),
+        ).fetchone()
+    return "saved", dict(row)
+
+
+def update_draft(
+    linkedin_url: str,
+    message_number: int,
+    text: str | None = None,
+    status: str | None = None,
+    fact_id: int | None = None,
+) -> tuple[str, dict | None]:
+    """Change a draft's text, status and/or linked fact (None keeps the link, 0 clears it). New text goes back to "draft" unless a status is
+    given with it, so an approval never carries over to words the user hasn't seen.
+    Returns (outcome, draft): "updated", "unchanged", "already_sent", "closed", "not_found"
+    or "bad_fact"."""
+    with closing(connect()) as conn, conn:
+        contact, draft = _find_draft(conn, linkedin_url, message_number)
+        if draft is None:
+            return "not_found", None
+        if draft["status"] == "sent":
+            return "already_sent", dict(draft)
+        if contact["status"] in ("replied", "finished"):
+            return "closed", dict(draft)
+        if fact_id and not _owns_fact(conn, contact["id"], fact_id):
+            return "bad_fact", None
+        new_fact = draft["fact_id"] if fact_id is None else (fact_id or None)
+        new_text = draft["text"] if text is None else text
+        new_status = status or (draft["status"] if new_text == draft["text"] else "draft")
+        if (new_text, new_status, new_fact) == (draft["text"], draft["status"], draft["fact_id"]):
+            return "unchanged", dict(draft)
+        row = conn.execute(
+            "UPDATE drafts SET text = ?, status = ?, fact_id = ?, updated_at = datetime('now') "
+            "WHERE id = ? RETURNING *",
+            (new_text, new_status, new_fact, draft["id"]),
+        ).fetchone()
+    return "updated", dict(row)
+
+
+def list_drafts(status: str | None = None) -> list[dict]:
+    """Drafts, oldest first, with whose they are. Optionally only one draft status."""
+    where, args = ("WHERE d.status = ?", [status]) if status is not None else ("", [])
+    with closing(connect()) as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT d.*, c.linkedin_url, c.name, c.status AS contact_status, "
+            "f.text AS fact_text, f.source_url AS fact_source_url "
+            "FROM drafts d JOIN contacts c ON c.id = d.contact_id "
+            f"LEFT JOIN facts f ON f.id = d.fact_id {where} ORDER BY d.id",
+            args,
+        )]
+
+
 def mark_sent(linkedin_url: str, message_number: int, today: date | None = None) -> tuple[str, dict | None]:
     """Record that message `message_number` was sent. Idempotent: repeating a call is harmless.
     Returns (outcome, contact). Outcome, checked in this order:
@@ -322,6 +438,11 @@ def mark_sent(linkedin_url: str, message_number: int, today: date | None = None)
             "UPDATE contacts SET messages_sent = ?, status = ?, next_follow_up = ? WHERE id = ? RETURNING *",
             (message_number, status, due, row["id"]),
         ).fetchone()
+        conn.execute(
+            "UPDATE drafts SET status = 'sent', updated_at = datetime('now') "
+            "WHERE contact_id = ? AND message_number = ?",
+            (row["id"], message_number),
+        )
     return "updated", dict(row)
 
 
